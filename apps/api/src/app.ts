@@ -18,7 +18,13 @@ import { CustomerStatsService } from './services/customer-stats.service.js';
 import { CustomerTicketService } from './services/ticket.service.js';
 import { SupportAvailabilityService } from './services/support-hours.service.js';
 import { SecurityService } from './services/security.service.js';
-import { PaymentService, DefaultPaymentProviderFactory } from './services/payment/index.js';
+import {
+  PaymentService,
+  DefaultPaymentProviderFactory,
+  resolveConfiguredPaymentProvider
+} from './services/payment/index.js';
+import { PAYWAY_SIGNATURE_HEADER, validatePayWayCallbackUrl } from './services/payment/payway-provider.js';
+import { processPayWayCallback } from './services/payment/payway-webhook.service.js';
 import { TelegramNotificationService } from './services/notifications/telegram-notification.service.js';
 import { ProductService, CategoryService, OrderService, DashboardService, AuditService, AdminUserService, AdminWalletService, AdminTicketService, AdminSettingsService, AdminPaymentService, AdminTopUpService, type CreateProductInput, type UpdateProductInput, type CreateCategoryInput, type UpdateCategoryInput } from './services/admin/index.js';
 import { SmmService, DefaultSmmProviderFactory } from './services/smm/index.js';
@@ -217,6 +223,13 @@ export function buildApp() {
     walletService,
     notificationService
   );
+  // PayWay settlement needs the wallet + notification services; these are the
+  // same instances the webhook route passes to processPayWayCallback.
+  const settlement = {
+    walletService,
+    notificationService,
+    fulfillmentService
+  };
   const productService = new ProductService(prisma);
   const categoryService = new CategoryService(prisma);
   const orderService = new OrderService(prisma, walletService);
@@ -367,15 +380,30 @@ export function buildApp() {
   // Deployment verification — proves which commit is live and which provider
   // path customer payments use. Call this endpoint after deploying to confirm
   // the KHQRCC normalization is active.
-  app.get('/api/health/deployment', async () => ({
-    status: 'ok' as const,
-    paymentProviderNormalization: 'KHQRCC',
-    // This string is the marker. If you see "KHQRCC" here, the normalization
-    // is active. If you see anything else, Railway is running old code.
-    customerPaymentProvider: 'KHQRCC',
-    providerSelection: 'POST /api/payments always uses selectedProvider=KHQRCC',
-    timestamp: new Date().toISOString()
-  }));
+  app.get('/api/health/deployment', async () => {
+    // Report only booleans and provider names — never a merchant id, API key or
+    // webhook secret.
+    const paywayProvider = paymentProviderFactory.getProvider('ABA_PAYWAY');
+    const paywayConfigured = paywayProvider.isAvailable();
+
+    return {
+      status: 'ok' as const,
+      orderProvider: resolveConfiguredPaymentProvider('PAYMENT_PROVIDER_ORDER'),
+      depositProvider: resolveConfiguredPaymentProvider('PAYMENT_PROVIDER_DEPOSIT'),
+      payway: {
+        configured: paywayConfigured,
+        environment: process.env.ABA_PAYWAY_ENVIRONMENT?.trim() || 'sandbox',
+        merchantIdPresent: Boolean(process.env.ABA_PAYWAY_MERCHANT_ID?.trim()),
+        apiKeyPresent: Boolean(process.env.ABA_PAYWAY_API_KEY?.trim()),
+        webhookSecretPresent: Boolean(process.env.ABA_PAYWAY_WEBHOOK_SECRET?.trim()),
+        // Mirrors the validator createPayment actually uses, so this cannot report
+        // "configured" for an internal or non-HTTPS URL that would refuse to send.
+        callbackUrlConfigured: validatePayWayCallbackUrl(process.env.ABA_PAYWAY_CALLBACK_URL).ok,
+        baseCurrency: process.env.ABA_PAYWAY_BASE_CURRENCY?.trim().toUpperCase() || 'USD'
+      },
+      timestamp: new Date().toISOString()
+    };
+  });
 
   // Connectivity-only diagnostic for deployments. Reports reachability and,
   // on failure, only the Prisma error class/code (never connection details).
@@ -1667,18 +1695,29 @@ export function buildApp() {
       return reply.status(400).send({ error: 'Invalid idempotency key' });
     }
 
-    // Customer-created payment sessions MUST use KHQR.cc (KHQRCC).
-    // Legacy provider names (KHQR, BAKONG, ABA_PAYWAY) from cached Mini App
-    // bundles are silently normalized to KHQRCC.
+    // The order payment provider is configured server-side (PAYMENT_PROVIDER_ORDER,
+    // default KHQRCC). A provider name sent by the Mini App is never trusted to
+    // select the settlement path: legacy names are normalized and an invalid
+    // value simply falls back to the configured provider.
     const validProviders = ['KHQR', 'BAKONG', 'ABA_PAYWAY', 'KHQRCC'];
     if (!validProviders.includes(body.provider)) {
       return reply.status(400).send({ error: 'Invalid payment provider' });
     }
 
     const requestedProvider = body.provider;
-    const selectedProvider: PrismaPaymentProvider = 'KHQRCC';
-    if (requestedProvider !== 'KHQRCC') {
-      console.warn(`[POST /api/payments] Normalizing legacy provider "${requestedProvider}" → "KHQRCC" for user=${dbUser.id} orderId=${body.orderId}`);
+    const configuredProvider = resolveConfiguredPaymentProvider('PAYMENT_PROVIDER_ORDER');
+    const selectedProvider: PrismaPaymentProvider = configuredProvider;
+
+    if (configuredProvider === 'ABA_PAYWAY') {
+      const payway = paymentProviderFactory.getProvider('ABA_PAYWAY');
+      if (!payway.isAvailable()) {
+        request.log.error({ reason: payway.getAvailabilityError() }, 'PAYMENT_PROVIDER_ORDER=ABA_PAYWAY but the provider is not configured');
+        return reply.status(503).send({ error: 'PayWay payments are not configured' });
+      }
+    }
+
+    if (requestedProvider !== selectedProvider) {
+      console.warn(`[POST /api/payments] Requested provider "${requestedProvider}" resolved to "${selectedProvider}" (PAYMENT_PROVIDER_ORDER) for user=${dbUser.id} orderId=${body.orderId}`);
     }
     console.info(`[POST /api/payments] user=${dbUser.id} orderId=${body.orderId} requestedProvider=${requestedProvider} selectedProvider=${selectedProvider}`);
 
@@ -1718,7 +1757,6 @@ export function buildApp() {
 
     const { id } = request.params as { id: string };
 
-    const paymentStatusStart = Date.now();
     console.info('[PAYMENT] GET status start', { paymentId: id });
     let result = await paymentService.getPaymentStatus(id, dbUser.id);
     console.info('[PAYMENT] GET status response', { paymentId: id, status: result.payment?.status, isExpired: result.isExpired, success: result.success });
@@ -2063,6 +2101,51 @@ export function buildApp() {
     } catch (error) {
       request.log.error({ err: error }, 'KHQR.cc webhook processing failed');
       return reply.status(200).send({ status: 'ok' });
+    }
+  });
+
+  // ==================== ABA PAYWAY WEBHOOK ====================
+  // PayWay signs every callback with X-PAYWAY-HMAC-SHA512. Even a valid signature
+  // is only a trigger: the payment state used for settlement is always read back
+  // from Check Transaction server-to-server (see processPayWayCallback).
+  app.post('/api/payments/webhook/payway', {
+    config: { rateLimit: { max: 120, timeWindow: '1 minute' } }
+  }, async (request, reply) => {
+    const rawSignature = request.headers[PAYWAY_SIGNATURE_HEADER];
+    const signature = Array.isArray(rawSignature) ? rawSignature[0] : rawSignature;
+    const body = (request.body && typeof request.body === 'object'
+      ? request.body
+      : {}) as Record<string, unknown>;
+
+    try {
+      const result = await processPayWayCallback(prisma, paymentService, settlement, {
+        body,
+        signature,
+        secret: process.env.ABA_PAYWAY_WEBHOOK_SECRET?.trim() || '',
+        // ABA's sample names only `YOUR_SECRET_KEY` without saying which value it
+        // is; independent implementations read it as the merchant API key. Trying
+        // both keeps a misconfigured secret from turning every callback into a 401
+        // while still rejecting unsigned requests and requests signed with neither.
+        fallbackSecrets: [process.env.ABA_PAYWAY_API_KEY?.trim() || '']
+      });
+
+      if (result.outcome === 'invalid_signature' && result.status === 401) {
+        await securityService.record({
+          eventType: 'PAYWAY_WEBHOOK_INVALID_SIGNATURE',
+          ip: request.ip,
+          metadata: { hasSignature: Boolean(signature) }
+        });
+      }
+
+      if (result.outcome === 'settled') {
+        request.log.info({ paymentId: result.paymentId }, 'PayWay callback settled a payment');
+      }
+
+      return reply.status(result.status).send({ status: result.outcome });
+    } catch (error) {
+      // Never leak provider or database detail to an unauthenticated caller.
+      request.log.error({ err: error }, 'PayWay webhook processing failed');
+      return reply.status(500).send({ error: 'Webhook processing failed' });
     }
   });
 
@@ -3914,9 +3997,12 @@ export function buildApp() {
       return reply.status(404).send({ error: 'Payment not found' });
     }
 
-    if (payment.provider !== 'KHQRCC') {
+    // Recheck is an authoritative server-to-server verification, never a manual
+    // "mark as paid". Only providers implemented by this service qualify.
+    const recheckableProviders = new Set(['KHQRCC', 'ABA_PAYWAY']);
+    if (!recheckableProviders.has(payment.provider)) {
       return reply.status(400).send({
-        error: `Only KHQRCC payments can be rechecked (this payment uses ${payment.provider})`
+        error: `Payment provider ${payment.provider} does not support rechecking`
       });
     }
 

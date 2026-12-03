@@ -547,7 +547,15 @@ function WalletContent() {
                 </div>
               )}
             </div>
-            {depositPayment.paymentUrl ? (
+            {depositPayment.qrCodeData || depositPayment.qrCodeImage ? (
+              <div className="mt-5 flex flex-col items-center gap-2">
+                <QrDisplay
+                  value={depositPayment.qrCodeData ?? depositPayment.qrCodeImage ?? ''}
+                  alt="KHQR deposit"
+                />
+                <p className="text-center text-xs text-soft">{t('payment.scanToPayAnyApp')}</p>
+              </div>
+            ) : depositPayment.paymentUrl ? (
               <div className="mt-5">
                 {iframeStatus === 'failed' ? (
                   <a
@@ -605,16 +613,6 @@ function WalletContent() {
                   </a>
                 )}
               </div>
-            ) : depositPayment.qrCodeData ? (
-              <>
-                <div className="mt-5 flex flex-col items-center gap-2">
-                  <QrDisplay
-                    value={depositPayment.qrCodeData}
-                    alt="KHQR deposit"
-                  />
-                  <p className="text-center text-xs text-soft">{t('payment.scanToPayAnyApp')}</p>
-                </div>
-              </>
             ) : null}
             {depositPayment.abapayDeeplink && (
               <div className="mt-4">

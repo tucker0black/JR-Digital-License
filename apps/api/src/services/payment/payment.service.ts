@@ -3,9 +3,28 @@ import type { PrismaClient, PaymentProvider as PrismaPaymentProvider } from '@pr
 import { Prisma } from '@prisma/client';
 import { ManualPaymentProvider } from './manual-provider.js';
 import { KHQRCCPaymentProvider } from './khqrcc-provider.js';
+import { PayWayPaymentProvider } from './payway-provider.js';
 import type { BasePaymentProvider, VerifyPaymentParams} from './provider.js';
 import type { CustomerWalletService } from '../wallet.service.js';
 import type { TelegramNotificationService } from '../notifications/telegram-notification.service.js';
+
+export type SelectablePaymentProvider = 'KHQRCC' | 'ABA_PAYWAY';
+
+/**
+ * Resolves a customer-facing payment provider from an env var.
+ * Accepts exactly KHQRCC or ABA_PAYWAY (case-insensitive, trimmed).
+ * Unset/empty defaults to KHQRCC; invalid values warn and fall back to KHQRCC.
+ */
+export function resolveConfiguredPaymentProvider(envName: string): SelectablePaymentProvider {
+  const raw = process.env[envName]?.trim();
+  if (!raw) return 'KHQRCC';
+  const normalized = raw.toUpperCase();
+  if (normalized === 'KHQRCC' || normalized === 'ABA_PAYWAY') {
+    return normalized;
+  }
+  console.warn(`[payment] Invalid ${envName} value; expected KHQRCC or ABA_PAYWAY. Falling back to KHQRCC.`);
+  return 'KHQRCC';
+}
 
 export interface PaymentProviderFactory {
   getProvider(type: PrismaPaymentProvider): BasePaymentProvider;
@@ -17,6 +36,7 @@ export class DefaultPaymentProviderFactory implements PaymentProviderFactory {
   constructor() {
     this.providers.set('MANUAL', new ManualPaymentProvider());
     this.providers.set('KHQRCC', new KHQRCCPaymentProvider());
+    this.providers.set('ABA_PAYWAY', new PayWayPaymentProvider());
   }
 
   getProvider(type: PrismaPaymentProvider): BasePaymentProvider {
@@ -201,6 +221,11 @@ export class PaymentService {
 
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
 
+    const metadata: Record<string, unknown> = { type: 'order', orderId, userId };
+    if (provider === 'ABA_PAYWAY') {
+      Object.assign(metadata, await this.lookupPayerName(userId));
+    }
+
     const createParams: Parameters<typeof providerInstance.createPayment>[0] = {
       orderId,
       amount: order.total.toString(),
@@ -208,7 +233,7 @@ export class PaymentService {
       reference: createPaymentReference('JR-OR'),
       idempotencyKey: idempotency,
       expiresAt,
-      metadata: { orderId, userId }
+      metadata
     };
 
     const providerResult = await providerInstance.createPayment(createParams);
@@ -301,7 +326,10 @@ export class PaymentService {
       return { success: false, error: 'Payment with this idempotency key already exists' };
     }
 
-    const provider = 'KHQRCC' as PrismaPaymentProvider;
+    const provider: PrismaPaymentProvider = resolveConfiguredPaymentProvider('PAYMENT_PROVIDER_DEPOSIT');
+    if (provider === 'ABA_PAYWAY' && normalizedCurrency !== 'USD') {
+      return { success: false, error: 'ABA PayWay deposits support USD only' };
+    }
     console.info(`[createDepositPayment] selected provider=${provider} amount=${amount.toFixed(2)} ${normalizedCurrency}`);
     const providerInstance = this.factory.getProvider(provider);
     if (!providerInstance.isAvailable()) {
@@ -352,7 +380,11 @@ export class PaymentService {
       reference: createPaymentReference('JR-DP'),
       idempotencyKey: idempotency,
       expiresAt,
-      metadata: { type: 'deposit', userId }
+      metadata: {
+        type: 'deposit',
+        userId,
+        ...(provider === 'ABA_PAYWAY' ? await this.lookupPayerName(userId) : {})
+      }
     };
 
     const providerResult = await providerInstance.createPayment(createParams);
@@ -400,6 +432,27 @@ export class PaymentService {
           : undefined
       }
     };
+  }
+
+  /**
+   * Best-effort payer name for providers that accept it (ABA PayWay).
+   * Never throws: a failed lookup must not block payment creation.
+   * No email is fabricated; a Telegram ID is not an email address.
+   */
+  private async lookupPayerName(userId: string): Promise<{ firstName?: string; lastName?: string }> {
+    try {
+      const user = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { firstName: true, lastName: true }
+      });
+      const names: { firstName?: string; lastName?: string } = {};
+      if (user?.firstName) names.firstName = user.firstName;
+      if (user?.lastName) names.lastName = user.lastName;
+      return names;
+    } catch (error) {
+      console.warn(`[payment] payer name lookup failed (continuing): ${error instanceof Error ? error.message : 'unknown error'}`);
+      return {};
+    }
   }
 
   private async expireOverdueDeposits(userId: string): Promise<void> {
@@ -817,8 +870,16 @@ export class PaymentService {
         }
       }
 
-      if (!payment.orderId && this.walletService) {
-        await this.walletService.creditDeposit({
+      if (!payment.orderId) {
+        const wallet = this.walletService;
+        if (!wallet) {
+          // Marking a deposit SUCCEEDED without crediting the wallet would lose
+          // the customer's money. Throwing rolls back the transaction so the
+          // payment stays PENDING and can be retried once wired correctly.
+          throw new Error('Wallet service is not configured; refusing to settle a deposit without crediting the wallet');
+        }
+
+        await wallet.creditDeposit({
           id: payment.id,
           amount: payment.amount,
           currency: payment.currency,

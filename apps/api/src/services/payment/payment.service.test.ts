@@ -106,7 +106,8 @@ class FakePayWayProvider extends BasePaymentProvider {
       expiresAt: params.expiresAt,
       qrCodeData: '00020101021230450012ABA0015KHQR02030405060708',
       qrCodeImage: 'data:image/png;base64,UkVNT1ZFRF9QYXlXZXlfUVE=',
-      paymentUrl: 'https://checkout-sandbox.payway.com.kh/qr/pw-123',
+      // QR-first contract: the PayWay provider no longer returns a paymentUrl,
+      // so the Mini App renders the native KHQR instead of a checkout iframe.
       metadata: {
         tranId: 'pw-tran-123456',
         reqTime: '20260828120000',
@@ -1052,7 +1053,8 @@ describe('PaymentService', () => {
       expect(result.payment?.qrCodeImage).toBe('data:image/png;base64,UkVNT1ZFRF9QYXlXZXlfUVE=');
       expect(result.payment?.abapayDeeplink).toBe('abamobilebank://ababank.com?type=payway&qrcode=pw-123');
       expect(result.payment?.checkoutQrUrl).toBe('https://checkout-sandbox.payway.com.kh/qr/pw-123');
-      expect(result.payment?.paymentUrl).toBe('https://checkout-sandbox.payway.com.kh/qr/pw-123');
+      // QR-first contract: PayWay surfaces the native KHQR, never an iframe URL.
+      expect(result.payment?.paymentUrl).toBeUndefined();
     });
 
     it('createDepositPayment now uses KHQRCC provider (deposits switched from KHQR to KHQRCC)', async () => {
@@ -1209,7 +1211,7 @@ describe('PaymentService', () => {
       });
 
       const first = await service.verifyPayment('payment-1');
-      const second = await service.verifyPayment('payment-1');
+      await service.verifyPayment('payment-1');
 
       expect(first.success).toBe(true);
       expect(first.status).toBe('SUCCEEDED');
@@ -1247,7 +1249,7 @@ describe('PaymentService', () => {
       });
 
       const first = await service.verifyPayment('payment-1');
-      const second = await service.verifyPayment('payment-1');
+      await service.verifyPayment('payment-1');
 
       expect(first.success).toBe(true);
       const paidUpdates = mock.prisma.order.update.mock.calls.filter(
@@ -1447,7 +1449,7 @@ describe('PaymentService', () => {
       expect(createCall[0].data.provider).toBe('KHQRCC');
     });
 
-    it('TEST 9: DefaultPaymentProviderFactory only registers MANUAL and KHQRCC — no PayWay or Bakong', () => {
+    it('TEST 9: DefaultPaymentProviderFactory registers MANUAL, KHQRCC and ABA_PAYWAY — not Bakong', () => {
       const freshFactory = new DefaultPaymentProviderFactory();
       const khqrcc = freshFactory.getProvider('KHQRCC');
       expect(khqrcc.providerType).toBe('KHQRCC');
@@ -1457,10 +1459,11 @@ describe('PaymentService', () => {
 
       expect(() => freshFactory.getProvider('BAKONG')).toThrow('not implemented');
       expect(() => freshFactory.getProvider('KHQR')).toThrow('not implemented');
-      expect(() => freshFactory.getProvider('ABA_PAYWAY')).toThrow('not implemented');
+      const payway = freshFactory.getProvider('ABA_PAYWAY');
+      expect(payway.providerType).toBe('ABA_PAYWAY');
     });
 
-    it('TEST 10: customer payment cannot select PayWay — route normalizes to KHQRCC', async () => {
+    it('TEST 10: default configuration keeps customer order payments on KHQRCC', async () => {
       mock.prisma.payment.findUnique.mockResolvedValue(null);
       mock.prisma.order.findUnique.mockResolvedValue(ORDER_ROW);
       mock.prisma.payment.findFirst.mockResolvedValue(null);

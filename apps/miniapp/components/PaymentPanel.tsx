@@ -10,7 +10,7 @@ export interface PaymentPanelProps {
   orderNumber?: number;
   orderTotal: string;
   orderCurrency: string;
-  provider?: 'KHQRCC';
+  provider?: 'KHQRCC' | 'ABA_PAYWAY';
   autoCreate?: boolean;
 }
 
@@ -289,7 +289,15 @@ export function PaymentPanel({
         )}
       </div>
 
-      {payment.paymentUrl ? (
+      {payment.qrCodeData || payment.qrCodeImage ? (
+        <div className="flex flex-col items-center gap-2">
+          <QrDisplay
+            value={payment.qrCodeData ?? payment.qrCodeImage ?? ''}
+            alt={`KHQR for order ${orderNumber !== undefined ? `#${orderNumber}` : ''}`}
+          />
+          <p className="text-center text-xs text-soft">{t('payment.scanToPayAnyApp')}</p>
+        </div>
+      ) : payment.paymentUrl ? (
         <div>
           {iframeStatus === 'failed' ? (
             <a
@@ -347,22 +355,29 @@ export function PaymentPanel({
             </a>
           )}
         </div>
-      ) : payment.qrCodeData ? (
-        <>
-          <div className="flex flex-col items-center gap-2">
-            <QrDisplay
-              value={payment.qrCodeData}
-              alt={`KHQR for order ${orderNumber !== undefined ? `#${orderNumber}` : ''}`}
-            />
-            <p className="text-center text-xs text-soft">{t('payment.scanToPayAnyApp')}</p>
-          </div>
-        </>
       ) : null}
 
-      {payment.abapayDeeplink && (
-        <p className="text-center text-xs text-soft">
-          {t('payment.deeplinkFallback')}
-        </p>
+      {payment.abapayDeeplink && !isTerminal && (
+        <div className="space-y-2">
+          <a
+            href={payment.abapayDeeplink}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="block w-full rounded-xl bg-gradient-to-r from-primary to-violet px-5 py-3 text-center font-semibold text-white shadow-md shadow-primary/20 transition-default hover:shadow-lg active:scale-95"
+          >
+            {t('payment.openAbaApp') || 'Open ABA Mobile'}
+          </a>
+          {payment.checkoutQrUrl && !payment.paymentUrl && (
+            <a
+              href={payment.checkoutQrUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="block text-center text-xs text-primary hover:underline"
+            >
+              {t('payment.openCheckoutPage') || 'Open checkout page in browser'}
+            </a>
+          )}
+        </div>
       )}
 
       {!isTerminal && (

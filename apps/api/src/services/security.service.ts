@@ -6,7 +6,8 @@ export type SecurityEventType =
   | 'AUTH_SUSPENDED_ACCOUNT'
   | 'UNAUTHORIZED_ORDER_ACCESS'
   | 'UNAUTHORIZED_PAYMENT_ACCESS'
-  | 'PAYMENT_REPLAY';
+  | 'PAYMENT_REPLAY'
+  | 'PAYWAY_WEBHOOK_INVALID_SIGNATURE';
 
 export interface RecordSecurityEventInput {
   eventType: SecurityEventType;

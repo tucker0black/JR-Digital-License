@@ -32,7 +32,7 @@ export function PaymentActions({
   orderCurrency
 }: PaymentActionsProps) {
   const { t } = useTranslation();
-  const [provider, setProvider] = useState<'KHQRCC' | null>(null);
+  const [provider, setProvider] = useState<'KHQRCC' | 'ABA_PAYWAY' | null>(null);
   const [walletBalance, setWalletBalance] = useState<number | null>(null);
   const [walletLoading, setWalletLoading] = useState(true);
   const [walletPaying, setWalletPaying] = useState(false);

@@ -2717,7 +2717,7 @@ describe('Customer Isolation', () => {
       expect(prisma.payment.create).not.toHaveBeenCalled();
     });
 
-    it('ROUTE NORMALIZATION: proves legacy ABA_PAYWAY triggers normalization and creates KHQRCC payment', async () => {
+    it('ROUTE NORMALIZATION: a legacy ABA_PAYWAY request still creates a KHQRCC payment by default', async () => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
       const response = await app.inject({
@@ -2732,12 +2732,14 @@ describe('Customer Isolation', () => {
       const createCall = prisma.payment.create.mock.calls[0];
       expect(createCall[0].data.provider).toBe('KHQRCC');
 
-      const normalizationWarning = warnSpy.mock.calls.find((call: unknown[]) =>
-        typeof call[0] === 'string' && call[0].includes('Normalizing')
+      // The provider is resolved server-side from PAYMENT_PROVIDER_ORDER (KHQRCC
+      // by default); the client-sent name never selects the settlement path.
+      const resolutionWarning = warnSpy.mock.calls.find((call: unknown[]) =>
+        typeof call[0] === 'string' && call[0].includes('resolved to')
       );
-      expect(normalizationWarning).toBeDefined();
-      expect(String(normalizationWarning![0])).toContain('ABA_PAYWAY');
-      expect(String(normalizationWarning![0])).toContain('KHQRCC');
+      expect(resolutionWarning).toBeDefined();
+      expect(String(resolutionWarning![0])).toContain('ABA_PAYWAY');
+      expect(String(resolutionWarning![0])).toContain('KHQRCC');
 
       warnSpy.mockRestore();
     });

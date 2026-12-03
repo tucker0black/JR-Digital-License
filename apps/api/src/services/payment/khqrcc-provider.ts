@@ -241,16 +241,10 @@ export class KHQRCCPaymentProvider extends BasePaymentProvider {
 
       // Safe: determine response type without exposing secrets
       let jsonParsed: unknown;
-      let jsonError: unknown;
-      let isJson = false;
       try {
         jsonParsed = rawBody ? JSON.parse(rawBody) : {};
-        jsonError = undefined;
-        isJson = true;
-      } catch (e) {
+      } catch {
         jsonParsed = undefined;
-        jsonError = e;
-        isJson = false;
       }
 
       // Log diagnostic information (safe - no secrets, always in production)

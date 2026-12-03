@@ -1,6 +1,7 @@
 import { buildApp } from './app.js';
 import { prisma } from './infrastructure/prisma.js';
 import { ensureAdminBootstrap } from './scripts/admin-bootstrap.js';
+import { verifyPendingPayWayPayments } from './services/payment/payway-polling.service.js';
 
 const port = Number(process.env.PORT ?? 4000);
 const host = process.env.HOST ?? '0.0.0.0';
@@ -15,6 +16,17 @@ let running = false;
 async function runExpirationWorker(): Promise<void> {
   if (running) return;
   running = true;
+  // Verify PayWay payments BEFORE expiring sessions. A payment made just before
+  // the local deadline must be confirmed rather than expired unverified;
+  // expiring first would release reserved stock and reset the order to DRAFT.
+  try {
+    // ABA PayWay callbacks are triggers we do not fully control, so polling is the
+    // safety net. Idempotency lives in PaymentService, so overlapping with the
+    // webhook (or another tick) is safe.
+    await verifyPendingPayWayPayments(prisma, { logger: app.log });
+  } catch (error) {
+    app.log.error({ err: error }, 'PayWay verification pass failed');
+  }
   try {
     const { PaymentExpirationService } = await import('./services/payment/payment-expiration.service.js');
     const paymentService = new PaymentExpirationService(prisma);
@@ -29,6 +41,8 @@ async function runExpirationWorker(): Promise<void> {
     if (reservationResult.releasedCount > 0) {
       app.log.info({ releasedCount: reservationResult.releasedCount }, 'Released expired stock reservations');
     }
+
+    // PayWay verification already ran before the expiration sweep.
   } catch (error) {
     app.log.error({ err: error }, 'Expiration worker failed');
   } finally {

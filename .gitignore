@@ -8,6 +8,12 @@ test-results/
 .env
 .env.local
 .env.production
+# Any other real environment file, at any depth (.env.staging, .env.production.local,
+# apps/api/.env, ...). Templates ending in `.example` stay committable so the
+# required variables can be documented — everything else is treated as secret.
+.env.*
+!.env.example
+!.env.production.example
 *.log
 secrets/
 apps/api/src/generated/
